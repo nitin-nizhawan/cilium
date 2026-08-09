@@ -3,7 +3,7 @@
 # Copyright Authors of Cilium
 # SPDX-License-Identifier: Apache-2.0
 
-ARG CILIUM_RUNTIME_IMAGE=quay.io/cilium/cilium-runtime:b3696ec9c32638840d771aab7394829863c2cad5@sha256:82dd10dc679e379847cdcbb2bf956143ff07ad931d9b47a4bfd2ef8c9b7d5d41
+ARG CILIUM_RUNTIME_IMAGE=quay.io/cilium/cilium-runtime:30f662c0c669c43761dfe623c723fece8886e211@sha256:036b50698772e2be717597d5c03caf4cba2839d3f4bbfd09cad3e443560a2662
 ARG TESTER_IMAGE=quay.io/cilium/image-tester:1785158849-4e7b7fc@sha256:41c24bb3a3fc35232e5d5f0cc87eb50765a857b08e4b9fda7075629b2c7f2bef
 ARG GOLANG_IMAGE=docker.io/library/golang:1.26.5@sha256:2005724102f45917a63e9d092fc0e4ea56ea575048ce147caad5f5f61502c365
 ARG CILIUM_LLVM_IMAGE=quay.io/cilium/cilium-llvm:19.1.7-1782898005-bed4da5@sha256:270bf0e70853c388b72c2247e4ade91d35d74898e2ec12edd5b72ace9ee34333

@@ -1,6 +1,6 @@
 {
   "name": "Cilium",
-  "image": "quay.io/cilium/cilium-builder:c7cc5cc544aa71502745e78a29844c98882208dd@sha256:201cd02a8f7e4e38a540238333d02200d9b62d2673f7f979e96135297be8bd88",
+  "image": "quay.io/cilium/cilium-builder:cc5dc4dbf5a42e88cbd455c68d965aa955d2aa28@sha256:f069ca93eb4498fdb3e9cf17d7328af6db39499c4b88a78cc76bb1e45470f596",
   "workspaceFolder": "/go/src/github.com/cilium/cilium",
   "workspaceMount": "source=${localWorkspaceFolder},target=/go/src/github.com/cilium/cilium,type=bind",
   "features": {
