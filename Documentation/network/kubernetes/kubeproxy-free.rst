@@ -1,3 +1,5 @@
+.. This file was not reviewed by a human before submission
+
 .. only:: not (epub or latex or html)
 
     WARNING: You are looking at unreleased Cilium documentation.
@@ -1535,6 +1537,21 @@ if the devices do not match across different nodes, the wildcard option can be
 used, e.g. ``devices=eth+``, which would match any device starting with prefix
 ``eth``. If no device can be matched the Cilium agent will try to perform auto
 detection.
+
+To restrict NodePort address selection to the Kubernetes node's primary IPv4 and
+IPv6 addresses, set ``nodePort.addresses`` to ``["primary"]``. For each address
+family, Cilium uses the first InternalIP, falling back to the first ExternalIP if
+no InternalIP is present. The selected address must be local to an eligible
+device or local route. If it is unavailable, Cilium does not substitute another
+device address. Selection is updated when the local node's addresses change.
+The ``primary`` keyword must be the only entry; it cannot be combined with CIDRs.
+Existing CIDR lists and the empty default retain their behavior.
+
+This selects destination IP addresses, not ingress interfaces: traffic arriving
+through another interface can still reach a selected destination IP. It does
+not change the socket-LB behavior described below. HostPort services with an
+unspecified host IP also use the selected NodePort addresses; explicitly bound
+HostPort addresses are unchanged.
 
 When multiple devices are used, only one device can be used for direct routing
 between Cilium nodes. By default, if a single device was detected or specified

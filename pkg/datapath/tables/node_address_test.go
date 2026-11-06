@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission
+
 package tables
 
 import (
@@ -23,7 +25,10 @@ import (
 	cmtypes "github.com/cilium/cilium/pkg/clustermesh/types"
 	"github.com/cilium/cilium/pkg/defaults"
 	"github.com/cilium/cilium/pkg/hive"
+	"github.com/cilium/cilium/pkg/ip"
 	"github.com/cilium/cilium/pkg/node"
+	"github.com/cilium/cilium/pkg/node/addressing"
+	nodeTypes "github.com/cilium/cilium/pkg/node/types"
 	"github.com/cilium/cilium/pkg/option"
 )
 
@@ -32,13 +37,18 @@ func TestNodeAddressConfig(t *testing.T) {
 	newHive := func() *hive.Hive {
 		return hive.New(
 			cell.Config(NodeAddressConfig{}),
-			cell.Invoke(func(c NodeAddressConfig) { cfg = c }),
+			cell.Invoke(func(c NodeAddressConfig) error {
+				cfg = c
+				_, err := c.nodePortPrefixes()
+				return err
+			}),
 		)
 	}
 	testCases := [][]string{
 		nil,                         // Empty
 		{"1.2.3.0/24"},              // IPv4
 		{"1.2.0.0/16", "fe80::/64"}, // IPv4 & IPv6
+		{"primary"},
 	}
 
 	for _, testCase := range testCases {
@@ -51,10 +61,26 @@ func TestNodeAddressConfig(t *testing.T) {
 			assert.NoError(t, h.Stop(tlog, context.TODO()), "Stop")
 			require.Len(t, cfg.NodePortAddresses, len(testCase))
 			for i := range testCase {
-				assert.Equal(t, testCase[i], cfg.NodePortAddresses[i].String())
+				assert.Equal(t, testCase[i], cfg.NodePortAddresses[i])
 			}
 		}
 	}
+	for _, invalid := range [][]string{
+		{"primary", "10.0.0.0/8"},
+		{"10.0.0.0/8", "primary"},
+		{"primary", "primary"},
+		{"Primary"},
+		{"10.0.0.1"},
+		{"10.0.0.0/33"},
+	} {
+		t.Run(strings.Join(invalid, ","), func(t *testing.T) {
+			h := newHive()
+			h.Viper().Set("nodeport-addresses", invalid)
+			require.ErrorContains(t, h.Start(hivetest.Logger(t), context.Background()), "nodeport-addresses")
+		})
+	}
+	_, err := (NodeAddressConfig{NodePortAddresses: []string{""}}).nodePortPrefixes()
+	require.ErrorContains(t, err, "invalid CIDR")
 }
 
 var (
@@ -674,6 +700,164 @@ func TestNodeAddressWhitelist(t *testing.T) {
 	}
 }
 
+func TestNodeAddressPrimary(t *testing.T) {
+	secondaryIPv4 := netip.MustParseAddr("10.0.0.2")
+	secondaryIPv6 := netip.MustParseAddr("2001:db8::2")
+	nodeAddress := func(typ addressing.AddressType, addr netip.Addr) nodeTypes.Address {
+		return nodeTypes.Address{Type: typ, IP: ip.AddrFrom(addr)}
+	}
+	for _, tt := range []struct {
+		name      string
+		addresses []nodeTypes.Address
+		want      []netip.Addr
+	}{
+		{
+			name:      "ipv4",
+			addresses: []nodeTypes.Address{nodeAddress(addressing.NodeExternalIP, testNodeIPv4)},
+			want:      []netip.Addr{testNodeIPv4},
+		},
+		{
+			name:      "ipv6",
+			addresses: []nodeTypes.Address{nodeAddress(addressing.NodeExternalIP, testNodeIPv6)},
+			want:      []netip.Addr{testNodeIPv6},
+		},
+		{
+			name: "dual-stack-internal-preferred",
+			addresses: []nodeTypes.Address{
+				nodeAddress(addressing.NodeExternalIP, secondaryIPv4),
+				nodeAddress(addressing.NodeExternalIP, secondaryIPv6),
+				nodeAddress(addressing.NodeInternalIP, testNodeIPv4),
+				nodeAddress(addressing.NodeInternalIP, testNodeIPv6),
+			},
+			want: []netip.Addr{testNodeIPv4, testNodeIPv6},
+		},
+		{
+			name: "first-internal-address-per-family",
+			addresses: []nodeTypes.Address{
+				nodeAddress(addressing.NodeInternalIP, testNodeIPv4),
+				nodeAddress(addressing.NodeInternalIP, secondaryIPv4),
+				nodeAddress(addressing.NodeInternalIP, testNodeIPv6),
+				nodeAddress(addressing.NodeInternalIP, secondaryIPv6),
+			},
+			want: []netip.Addr{testNodeIPv4, testNodeIPv6},
+		},
+		{
+			name: "external-fallback-per-family",
+			addresses: []nodeTypes.Address{
+				nodeAddress(addressing.NodeInternalIP, testNodeIPv4),
+				nodeAddress(addressing.NodeExternalIP, testNodeIPv6),
+			},
+			want: []netip.Addr{testNodeIPv4, testNodeIPv6},
+		},
+		{name: "missing-node-addresses"},
+		{
+			name:      "node-address-not-local",
+			addresses: []nodeTypes.Address{nodeAddress(addressing.NodeInternalIP, netip.MustParseAddr("192.0.2.1"))},
+		},
+		{
+			name:      "cilium-address-is-not-node-primary",
+			addresses: []nodeTypes.Address{nodeAddress(addressing.NodeCiliumInternalIP, testNodeIPv4)},
+		},
+		{
+			name:      "loopback-is-not-nodeport",
+			addresses: []nodeTypes.Address{nodeAddress(addressing.NodeInternalIP, netip.MustParseAddr("127.0.0.1"))},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db, devices, nodeAddrs, localNodeStore := fixture(t, defaults.AddressScopeMax, func(h *hive.Hive) {
+				h.Viper().Set("nodeport-addresses", "primary")
+			})
+			localNodeStore.Update(func(n *node.LocalNode) {
+				n.IPAddresses = tt.addresses
+			})
+			txn := db.WriteTxn(devices)
+			_, watch := nodeAddrs.AllWatch(txn)
+			for _, dev := range []*Device{
+				{
+					Index: 1, Name: "eth0", Selected: true, Flags: net.FlagUp,
+					Addrs: []DeviceAddress{
+						{Addr: testNodeIPv4, Scope: RT_SCOPE_UNIVERSE},
+						{Addr: secondaryIPv6, Scope: RT_SCOPE_UNIVERSE},
+						{Addr: netip.MustParseAddr("127.0.0.1"), Scope: RT_SCOPE_HOST},
+					},
+				},
+				{
+					Index: 2, Name: "eth1", Selected: true, Flags: net.FlagUp,
+					Addrs: []DeviceAddress{
+						{Addr: secondaryIPv4, Scope: RT_SCOPE_UNIVERSE},
+						{Addr: testNodeIPv6, Scope: RT_SCOPE_UNIVERSE},
+					},
+				},
+				{
+					Index: 3, Name: defaults.HostDevice, Flags: net.FlagUp,
+					Addrs: []DeviceAddress{{Addr: testNodeIPv4, Scope: RT_SCOPE_UNIVERSE}},
+				},
+			} {
+				_, _, err := devices.Insert(txn, dev)
+				require.NoError(t, err)
+			}
+			txn.Commit()
+			select {
+			case <-watch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("node addresses were not reconciled")
+			}
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				txn := db.ReadTxn()
+				assert.Len(c, statedb.Collect(nodeAddrs.List(txn, NodeAddressesByDeviceName("eth1"))), 2)
+				var got []netip.Addr
+				for addr := range nodeAddrs.List(txn, NodeAddressesByNodePort(true)) {
+					assert.NotEqual(c, defaults.HostDevice, addr.DeviceName)
+					assert.NotEqual(c, WildcardDeviceName, addr.DeviceName)
+					got = append(got, addr.Addr)
+				}
+				assert.ElementsMatch(c, tt.want, got)
+			}, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestNodeAddressPrimaryNodeIPChange(t *testing.T) {
+	db, devices, nodeAddrs, localNodeStore := fixture(t, defaults.AddressScopeMax, func(h *hive.Hive) {
+		h.Viper().Set("nodeport-addresses", "primary")
+	})
+	newIPv4 := netip.MustParseAddr("10.0.0.2")
+	txn := db.WriteTxn(devices)
+	_, _, err := devices.Insert(txn, &Device{
+		Index: 1, Name: "eth0", Selected: true, Flags: net.FlagUp,
+		Addrs: []DeviceAddress{
+			{Addr: testNodeIPv4, Scope: RT_SCOPE_UNIVERSE},
+			{Addr: newIPv4, Scope: RT_SCOPE_UNIVERSE},
+			{Addr: testNodeIPv6, Scope: RT_SCOPE_UNIVERSE},
+		},
+	})
+	require.NoError(t, err)
+	txn.Commit()
+	check := func(want ...netip.Addr) {
+		t.Helper()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			var got []netip.Addr
+			for addr := range nodeAddrs.List(db.ReadTxn(), NodeAddressesByNodePort(true)) {
+				got = append(got, addr.Addr)
+			}
+			assert.ElementsMatch(c, want, got)
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+	check(testNodeIPv4, testNodeIPv6)
+	localNodeStore.Update(func(n *node.LocalNode) {
+		n.SetNodeExternalIP(newIPv4)
+	})
+	check(newIPv4, testNodeIPv6)
+	localNodeStore.Update(func(n *node.LocalNode) {
+		n.IPAddresses = nil
+	})
+	check()
+	localNodeStore.Update(func(n *node.LocalNode) {
+		n.SetNodeInternalIP(testNodeIPv4)
+	})
+	check(testNodeIPv4)
+}
+
 // TestNodeAddressUpdate tests incremental updates to the node addresses.
 func TestNodeAddressUpdate(t *testing.T) {
 	db, devices, nodeAddrs, _ := fixture(t, defaults.AddressScopeMax, func(*hive.Hive) {})
@@ -1184,6 +1368,7 @@ func TestNodeAddressFromRoute(t *testing.T) {
 	testCases := []struct {
 		name                string
 		nodePortAddrs       []string
+		primaryNodeIP       bool
 		ipAlreadyOnDevice   bool // To test duplicate avoidance
 		differentIPOnDevice bool // To test primary selection with existing device IP
 		customizeRoute      func(*Route)
@@ -1203,6 +1388,26 @@ func TestNodeAddressFromRoute(t *testing.T) {
 			name:               "nodeport-cidr-no-match",
 			nodePortAddrs:      []string{"192.168.0.0/16"},
 			expectNodePortFlag: false, // Address is NOT in the whitelisted CIDR
+		},
+		{
+			name:               "nodeport-primary-match",
+			nodePortAddrs:      []string{"primary"},
+			primaryNodeIP:      true,
+			expectNodePortFlag: true,
+		},
+		{
+			name:          "nodeport-primary-no-match",
+			nodePortAddrs: []string{"primary"},
+		},
+		{
+			name:               "ipv6-route-nodeport-primary-match",
+			nodePortAddrs:      []string{"primary"},
+			primaryNodeIP:      true,
+			expectNodePortFlag: true,
+		},
+		{
+			name:          "ipv6-route-nodeport-primary-no-match",
+			nodePortAddrs: []string{"primary"},
 		},
 		{
 			name:              "duplicate-ip",
@@ -1250,10 +1455,11 @@ func TestNodeAddressFromRoute(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// Set up a self-contained test environment for this case.
 			var (
-				db        *statedb.DB
-				devices   statedb.RWTable[*Device]
-				routes    statedb.RWTable[*Route]
-				nodeAddrs statedb.Table[NodeAddress]
+				db             *statedb.DB
+				devices        statedb.RWTable[*Device]
+				routes         statedb.RWTable[*Route]
+				nodeAddrs      statedb.Table[NodeAddress]
+				localNodeStore *node.LocalNodeStore
 			)
 
 			h := hive.New(
@@ -1276,11 +1482,12 @@ func TestNodeAddressFromRoute(t *testing.T) {
 				),
 
 				// Capture table handles for use in the test.
-				cell.Invoke(func(db_ *statedb.DB, d statedb.RWTable[*Device], r statedb.RWTable[*Route], na statedb.Table[NodeAddress]) {
+				cell.Invoke(func(db_ *statedb.DB, d statedb.RWTable[*Device], r statedb.RWTable[*Route], na statedb.Table[NodeAddress], lns *node.LocalNodeStore) {
 					db = db_
 					devices = d
 					routes = r
 					nodeAddrs = na
+					localNodeStore = lns
 				}),
 			)
 
@@ -1307,6 +1514,11 @@ func TestNodeAddressFromRoute(t *testing.T) {
 			}
 
 			// Perform the action we want to test
+			if tc.primaryNodeIP {
+				localNodeStore.Update(func(n *node.LocalNode) {
+					n.SetNodeInternalIP(routeBasedIP)
+				})
+			}
 			txn := db.WriteTxn(devices, routes)
 			_, watch := nodeAddrs.AllWatch(txn)
 

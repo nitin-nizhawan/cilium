@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
+// This file was not reviewed by a human before submission
+
 package tables
 
 import (
@@ -45,6 +47,8 @@ type NodeAddress struct {
 	// NodePort is true if this address is to be used for NodePort.
 	// If --nodeport-addresses is set, then all addresses on native
 	// devices that are contained within the specified CIDRs are chosen.
+	// With "primary", only the Kubernetes node's primary IPv4 and IPv6
+	// addresses are chosen.
 	// If it is not set, then only the primary IPv4 and/or IPv6 address
 	// of each native device is used.
 	NodePort bool
@@ -94,7 +98,25 @@ func (n NodeAddress) TableRow() []string {
 }
 
 type NodeAddressConfig struct {
-	NodePortAddresses []netip.Prefix `mapstructure:"nodeport-addresses"`
+	NodePortAddresses []string `mapstructure:"nodeport-addresses"`
+}
+
+func (c NodeAddressConfig) nodePortPrefixes() ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, address := range c.NodePortAddresses {
+		if address == "primary" {
+			if len(c.NodePortAddresses) != 1 {
+				return nil, fmt.Errorf("nodeport-addresses: primary must be the only entry")
+			}
+			return nil, nil
+		}
+		prefix, err := netip.ParsePrefix(address)
+		if err != nil {
+			return nil, fmt.Errorf("nodeport-addresses: invalid CIDR %q: %w", address, err)
+		}
+		prefixes = append(prefixes, prefix)
+	}
+	return prefixes, nil
 }
 
 type NodeAddressKey struct {
@@ -205,7 +227,7 @@ func (NodeAddressConfig) Flags(flags *pflag.FlagSet) {
 	flags.StringSlice(
 		"nodeport-addresses",
 		nil,
-		"A whitelist of CIDRs to limit which IPs are used for NodePort. If not set, primary IPv4 and/or IPv6 address of each native device is used.")
+		"A whitelist of CIDRs, or 'primary' to use only the Kubernetes node's primary IPv4 and IPv6 addresses, for NodePort. If not set, primary IPv4 and/or IPv6 address of each native device is used.")
 }
 
 type nodeAddressControllerParams struct {
@@ -227,6 +249,8 @@ type nodeAddressController struct {
 	nodeAddressControllerParams
 
 	fallbackAddresses fallbackAddresses
+	nodePortPrefixes  []netip.Prefix
+	nodePortPrimary   bool
 }
 
 // newNodeAddressController constructs the node address controller & registers its
@@ -235,7 +259,15 @@ type nodeAddressController struct {
 // that depends on Table[NodeAddress] and allows it to populate it before
 // it is accessed.
 func newNodeAddressController(p nodeAddressControllerParams) (tbl statedb.Table[NodeAddress], err error) {
-	n := nodeAddressController{nodeAddressControllerParams: p}
+	prefixes, err := p.Config.nodePortPrefixes()
+	if err != nil {
+		return nil, err
+	}
+	n := nodeAddressController{
+		nodeAddressControllerParams: p,
+		nodePortPrefixes:            prefixes,
+		nodePortPrimary:             slices.Contains(p.Config.NodePortAddresses, "primary"),
+	}
 	n.register()
 	return n.NodeAddresses, nil
 }
@@ -281,10 +313,22 @@ func (n *nodeAddressController) reconcile(health cell.Health) *statedb.WatchSet 
 	rtxn := n.DB.ReadTxn()
 
 	var k8sIPv4, k8sIPv6 netip.Addr
-	if localNode, _, watch, found := n.Nodes.GetWatch(rtxn, node.LocalNodeQuery); found {
-		k8sIPv4 = addressing.ExtractNodeIP[nodeTypes.Address](localNode.IPAddresses, false)
-		k8sIPv6 = addressing.ExtractNodeIP[nodeTypes.Address](localNode.IPAddresses, true)
-		ws.Add(watch)
+	localNode, _, watch, found := n.Nodes.GetWatch(rtxn, node.LocalNodeQuery)
+	ws.Add(watch)
+	if found {
+		if n.nodePortPrimary {
+			k8sIPv4 = localNode.GetNodeInternalIPv4()
+			if !k8sIPv4.IsValid() {
+				k8sIPv4 = localNode.GetNodeExternalIPv4()
+			}
+			k8sIPv6 = localNode.GetNodeInternalIPv6()
+			if !k8sIPv6.IsValid() {
+				k8sIPv6 = localNode.GetNodeExternalIPv6()
+			}
+		} else {
+			k8sIPv4 = addressing.ExtractNodeIP[nodeTypes.Address](localNode.IPAddresses, false)
+			k8sIPv6 = addressing.ExtractNodeIP[nodeTypes.Address](localNode.IPAddresses, true)
+		}
 	}
 
 	// Get iterators for the current state and new watch channels.
@@ -343,7 +387,7 @@ func (n *nodeAddressController) reconcile(health cell.Health) *statedb.WatchSet 
 
 		nodePort := false
 		if len(n.Config.NodePortAddresses) > 0 {
-			nodePort = dev.Name != defaults.HostDevice && ip.PrefixesContains(n.Config.NodePortAddresses, dst.Addr())
+			nodePort = dev.Name != defaults.HostDevice && n.isNodePortAddress(dst.Addr(), k8sIPv4, k8sIPv6)
 
 		}
 		hasPrimary := false
@@ -474,6 +518,14 @@ func (n *nodeAddressController) shouldUseDeviceForNodeAddress(dev *Device) bool 
 	return true
 }
 
+func (n *nodeAddressController) isNodePortAddress(addr, k8sIPv4, k8sIPv6 netip.Addr) bool {
+	if n.nodePortPrimary {
+		return addr.IsValid() && !addr.IsUnspecified() && !addr.IsLoopback() &&
+			(addr.Unmap() == k8sIPv4.Unmap() || addr.Unmap() == k8sIPv6.Unmap())
+	}
+	return ip.PrefixesContains(n.nodePortPrefixes, addr)
+}
+
 func (n *nodeAddressController) getAddressesFromDevice(dev *Device, k8sIPv4, k8sIPv6 netip.Addr) []NodeAddress {
 	if !n.shouldUseDeviceForNodeAddress(dev) {
 		return nil
@@ -552,7 +604,7 @@ func (n *nodeAddressController) getAddressesFromDevice(dev *Device, k8sIPv4, k8s
 		// by the logic following this loop.
 		nodePort := false
 		if len(n.Config.NodePortAddresses) > 0 {
-			nodePort = dev.Name != defaults.HostDevice && ip.PrefixesContains(n.Config.NodePortAddresses, addr.Addr)
+			nodePort = dev.Name != defaults.HostDevice && n.isNodePortAddress(addr.Addr, k8sIPv4, k8sIPv6)
 		}
 		addrs = append(addrs,
 			NodeAddress{

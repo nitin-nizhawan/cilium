@@ -1,3 +1,5 @@
+.. This file was not reviewed by a human before submission
+
 .. only:: not (epub or latex or html)
 
     WARNING: You are looking at unreleased Cilium documentation.
@@ -253,6 +255,14 @@ Cilium to the state it was in prior to the upgrade.
     new features via the :term:`ConfigMap`.
 
 .. include:: upgrade-notes.inc
+
+NodePort primary addresses
+=========================
+
+The ``nodePort.addresses`` Helm setting now accepts ``["primary"]`` to select
+only the Kubernetes node's primary IPv4 and IPv6 addresses. Existing CIDR lists
+and the empty default are unchanged. Before downgrading to a version without
+this support, replace ``primary`` with explicit CIDRs or restore the default.
 
 Advanced
 ========

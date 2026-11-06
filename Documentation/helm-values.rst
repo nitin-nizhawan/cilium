@@ -1,3 +1,5 @@
+.. This file was not reviewed by a human before submission
+
 ..
   AUTO-GENERATED. Please DO NOT edit manually.
 
@@ -3329,7 +3331,7 @@
      - object
      - ``{"addresses":null,"autoProtectPortRange":true,"bindProtection":true,"enableDynamicSourceLookup":false,"enableHealthCheck":true,"enableHealthCheckLoadBalancerIP":false,"extendedNATPortRange":""}``
    * - :spelling:ignore:`nodePort.addresses`
-     - List of CIDRs for choosing which IP addresses assigned to native devices are used for NodePort load-balancing. By default this is empty and the first suitable, preferably private, IPv4 and IPv6 address assigned to each device is used.  Example:    addresses: ["192.168.1.0/24", "2001::/64"]
+     - List of CIDRs for choosing which IP addresses assigned to native devices are used for NodePort load-balancing. By default this is empty and the first suitable, preferably private, IPv4 and IPv6 address assigned to each device is used. Set to ["primary"] to use only the Kubernetes node's primary IPv4 and IPv6 addresses, preferring InternalIP over ExternalIP for each family. "primary" cannot be combined with CIDRs.  Example:    addresses: ["192.168.1.0/24", "2001::/64"]
      - string
      - ``nil``
    * - :spelling:ignore:`nodePort.autoProtectPortRange`
